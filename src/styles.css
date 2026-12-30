@@ -53,8 +53,11 @@ body {
   flex-shrink: 0;
 }
 
-.header-text {
+.header-title {
   min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
 }
 
 .header h1 {
@@ -62,12 +65,15 @@ body {
   font-size: 15px;
   font-weight: 600;
   color: #1f2329;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.subtitle {
-  margin: 1px 0 0;
+.version {
   font-size: 11px;
   color: #8f959e;
+  flex-shrink: 0;
 }
 
 /* 卡片 */
@@ -668,6 +674,53 @@ body {
 }
 
 /* 日志 */
+.log-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.log-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: #8f959e;
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.log-toggle:hover {
+  color: #1f2329;
+  background: #f0f1f2;
+}
+
+/* 标题右侧的展开把手 */
+.log-pull {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid #dee0e3;
+  border-radius: 6px;
+  background: #fff;
+  color: #646a73;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.log-pull:hover {
+  color: #3370ff;
+  border-color: #3370ff;
+}
+
 .log-list {
   display: flex;
   flex-direction: column;

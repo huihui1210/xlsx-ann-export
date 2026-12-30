@@ -139,6 +139,7 @@ export default function App() {
   const [busy, setBusy] = useState<BusyAction>(null);
   const [progress, setProgress] = useState<{ label: string; done: number; total: number } | null>(null);
   const [logs, setLogs] = useState<LogItem[]>([]);
+  const [logsCollapsed, setLogsCollapsed] = useState(false);
   const [mergeSummary, setMergeSummary] = useState<MergeSummary | null>(null);
   const [judgements, setJudgements] = useState<RecordJudgement[] | null>(null);
   const [templateCandidates, setTemplateCandidates] = useState<TemplateCandidate[]>([]);
@@ -149,12 +150,43 @@ export default function App() {
   const refreshingRef = useRef(false);
   const signatureRef = useRef('');
   const logSeqRef = useRef(0);
+  const logTimerRef = useRef<number | null>(null);
 
   const pushLog = useCallback((level: LogLevel, text: string) => {
     logSeqRef.current += 1;
     const item: LogItem = { id: logSeqRef.current, level, text };
     setLogs((prev) => [...prev.slice(-199), item]);
   }, []);
+
+  const clearLogTimer = useCallback(() => {
+    if (logTimerRef.current !== null) {
+      window.clearTimeout(logTimerRef.current);
+      logTimerRef.current = null;
+    }
+  }, []);
+
+  const collapseLogs = useCallback(() => {
+    clearLogTimer();
+    setLogsCollapsed(true);
+  }, [clearLogTimer]);
+
+  const expandLogs = useCallback(() => {
+    clearLogTimer();
+    setLogsCollapsed(false);
+  }, [clearLogTimer]);
+
+  // 有新日志时展开执行记录，3 秒后自动收起
+  useEffect(() => {
+    clearLogTimer();
+    if (logs.length === 0) return;
+    setLogsCollapsed(false);
+    logTimerRef.current = window.setTimeout(() => {
+      logTimerRef.current = null;
+      setLogsCollapsed(true);
+    }, 3000);
+  }, [logs, clearLogTimer]);
+
+  useEffect(() => clearLogTimer, [clearLogTimer]);
 
   const refreshContext = useCallback(async (silent = false) => {
     if (refreshingRef.current) return;
@@ -887,11 +919,57 @@ export default function App() {
     <div className="app">
       <header className="header">
         <div className="header-icon">合</div>
-        <div className="header-text">
+        <div className="header-title">
           <h1>附件合并与公告生成</h1>
-          <p className="subtitle">v0.7.8</p>
+          <span className="version">v0.7.9</span>
         </div>
+        {logs.length > 0 && logsCollapsed && (
+          <button type="button" className="log-pull" title="展开执行记录" onClick={expandLogs}>
+            <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+              <path
+                d="M2.5 4.5L6 8l3.5-3.5"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </button>
+        )}
       </header>
+
+      {logs.length > 0 && !logsCollapsed && (
+        <section className="card">
+          <div className="card-top">
+            <span className="card-label">执行记录</span>
+            <div className="log-actions">
+              <button type="button" className="text-btn" onClick={() => setLogs([])}>
+                清空
+              </button>
+              <button type="button" className="log-toggle" title="收起执行记录" onClick={collapseLogs}>
+                <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+                  <path
+                    d="M2.5 7.5L6 4l3.5 3.5"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </button>
+            </div>
+          </div>
+          <div className="log-list">
+            {logs.map((item) => (
+              <div className={`log-item log-${item.level}`} key={item.id}>
+                {item.text}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {notInHost && (
         <div className="banner banner-warning">
@@ -1443,24 +1521,6 @@ export default function App() {
           >
             {busy === 'announce' ? '正在生成公告…' : '生成公告'}
           </button>
-        </section>
-      )}
-
-      {logs.length > 0 && (
-        <section className="card">
-          <div className="card-top">
-            <span className="card-label">执行记录</span>
-            <button type="button" className="text-btn" onClick={() => setLogs([])}>
-              清空
-            </button>
-          </div>
-          <div className="log-list">
-            {logs.map((item) => (
-              <div className={`log-item log-${item.level}`} key={item.id}>
-                {item.text}
-              </div>
-            ))}
-          </div>
         </section>
       )}
     </div>
