@@ -31,10 +31,6 @@ export interface PluginSettings {
   categoryColumnName: string;
   /** 判定：类别规则（顺序即优先级） */
   categoryRules: CategoryRule[];
-  /** 判定：回写类别/类别数字到文本字段 */
-  categoryWriteBack: boolean;
-  categoryNameFieldName: string;
-  categoryNumberFieldName: string;
   /** 判定：回填各类别数量到同名数字字段（隐藏字段同样可写） */
   categoryCountWriteBack: boolean;
 
@@ -68,9 +64,6 @@ export function defaultSettings(): PluginSettings {
     mergeDownload: false,
     categoryColumnName: '作业类别',
     categoryRules: defaultRules(),
-    categoryWriteBack: false,
-    categoryNameFieldName: '作业类别',
-    categoryNumberFieldName: '类别数字',
     categoryCountWriteBack: true,
     templateTableId: '',
     templateFieldId: '',
@@ -102,8 +95,6 @@ export function loadSettings(tableId: string): PluginSettings {
       mergeTableName: data.mergeTableName || defaults.mergeTableName,
       categoryColumnName: data.categoryColumnName || defaults.categoryColumnName,
       categoryRules: data.categoryRules ? normalizeRules(data.categoryRules) : defaults.categoryRules,
-      categoryNameFieldName: data.categoryNameFieldName || defaults.categoryNameFieldName,
-      categoryNumberFieldName: data.categoryNumberFieldName || defaults.categoryNumberFieldName,
       annNamingTemplate:
         !data.annNamingTemplate || data.annNamingTemplate === LEGACY_NAMING_TEMPLATE
           ? defaults.annNamingTemplate

@@ -18,7 +18,6 @@ import {
   downloadBlob,
   ensureAttachmentField,
   ensureResultTable,
-  ensureTextField,
   getContext,
   getRecordsByIds,
   listTemplateCandidates,
@@ -26,7 +25,6 @@ import {
   recordLabel,
   setAttachmentCell,
   setNumberCell,
-  setTextCell,
   uploadFiles,
   type BaseRecord,
   type ContextInfo,
@@ -88,9 +86,9 @@ interface Tally {
 }
 
 const TABS: { key: TabKey; label: string }[] = [
+  { key: 'announce', label: '公告生成' },
   { key: 'merge', label: 'Excel 合并' },
   { key: 'judge', label: '判定与汇算' },
-  { key: 'announce', label: '公告生成' },
 ];
 
 function errMsg(error: unknown): string {
@@ -115,7 +113,13 @@ function isSameContext(a: ContextInfo | null, b: ContextInfo): boolean {
   if (a.recordIds.join(',') !== b.recordIds.join(',')) return false;
   if (a.multiSelectSupported !== b.multiSelectSupported) return false;
   if (a.fields.length !== b.fields.length) return false;
-  return a.fields.every((f, idx) => f.id === b.fields[idx].id && f.name === b.fields[idx].name);
+  return a.fields.every(
+    (f, idx) =>
+      f.id === b.fields[idx].id &&
+      f.name === b.fields[idx].name &&
+      f.type === b.fields[idx].type &&
+      f.isPrimary === b.fields[idx].isPrimary,
+  );
 }
 
 /** 将一条记录的所有字段值转为“字段名 → 文本”，供公告模板按 {{字段名}} 引用 */
@@ -135,7 +139,7 @@ export default function App() {
   const [notInHost, setNotInHost] = useState(false);
   const [settings, setSettings] = useState<PluginSettings>(defaultSettings);
   const [settingsTableId, setSettingsTableId] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<TabKey>('merge');
+  const [activeTab, setActiveTab] = useState<TabKey>('announce');
   const [busy, setBusy] = useState<BusyAction>(null);
   const [progress, setProgress] = useState<{ label: string; done: number; total: number } | null>(null);
   const [logs, setLogs] = useState<LogItem[]>([]);
@@ -257,6 +261,11 @@ export default function App() {
     }
     lastSelectedKeyRef.current = selectedKey;
   }, [selectedKey]);
+
+  // 类别规则、列名或源字段变化后，旧判定结果失效
+  useEffect(() => {
+    setJudgements(null);
+  }, [settings.categoryRules, settings.categoryColumnName, settings.sourceFieldId]);
 
   const attachmentFields = useMemo(
     () => (ctx ? ctx.fields.filter((f) => f.type === FieldType.Attachment) : []),
@@ -423,7 +432,7 @@ export default function App() {
         });
       });
       if (rawTasks.length === 0) {
-        pushLog('warn', '选中记录在源附件字段中没有 Excel 文件（.xlsx / .xls / .csv）');
+        pushLog('warn', '选中记录在源附件字段中没有可合并的 Excel 文件');
         return;
       }
 
@@ -540,7 +549,7 @@ export default function App() {
       });
       pushLog(
         'info',
-        `表头沿用首份文件「${firstFileName}」，其余 ${Math.max(0, inputs.length - 1)} 份按创建时间先后追加${reindexed ? `，序号已重排为 1~${merged.totalDataRows}` : '（未检测到“序号”列，未重排序号）'}`,
+        `表头沿用首份文件「${firstFileName}」，其余 ${Math.max(0, inputs.length - 1)} 份按上传时间先后追加${reindexed ? `，序号已重排为 1~${merged.totalDataRows}` : ''}`,
       );
       pushLog(
         'success',
@@ -669,16 +678,6 @@ export default function App() {
       results
         .filter((r) => r.conflict)
         .forEach((r) => pushLog('warn', `${r.recordLabel}：${r.message ?? '类别存在分歧'}`));
-
-      if (settings.categoryWriteBack) {
-        const nameFieldId = await ensureTextField(table, settings.categoryNameFieldName.trim() || '作业类别');
-        const numberFieldId = await ensureTextField(table, settings.categoryNumberFieldName.trim() || '类别数字');
-        for (const r of results) {
-          await setTextCell(table, r.recordId, nameFieldId, r.matched ? r.category : '未匹配');
-          await setTextCell(table, r.recordId, numberFieldId, r.number);
-        }
-        pushLog('success', `已回写作业类别 / 类别数字到 ${results.length} 条记录`);
-      }
 
       if (settings.categoryCountWriteBack) {
         await fillCategoryCounts(table, results);
@@ -810,10 +809,12 @@ export default function App() {
               categoryNumber: judge.number,
               recordName: label,
               index: i + 1,
-              fileNameBase: '',
               date: dayDate,
             });
-            const baseName = buildFileName(settings.annNamingTemplate, vars, '');
+            const baseName = buildFileName(settings.annNamingTemplate, vars, '').replace(
+              /\.(docx|pdf)$/i,
+              '',
+            );
             vars.fileName = baseName;
             setProgress({
               label: `生成公告 ${i + 1}/${records.length}（${dayText}）：${label}`,
@@ -841,7 +842,7 @@ export default function App() {
           okCount += 1;
           pushLog(
             'success',
-            `${label}：${judge.category}，${parsedDates.dates.length} 天共 ${files.length} 个文件（${files[0]?.name ?? ''}${files.length > 1 ? ' 等' : ''}）`,
+            `${label}：${judge.category}，${parsedDates.dates.length} 天共 ${files.length} 个文件`,
           );
         } catch (error) {
           failCount += 1;
@@ -920,7 +921,7 @@ export default function App() {
       <header className="header">
         <div className="header-icon">合</div>
         <div className="header-title">
-          <h1>附件合并与公告生成</h1>
+          <h1>Excel 合并与公告生成</h1>
           <span className="version">v0.7.10</span>
         </div>
         {logs.length > 0 && logsCollapsed && (
@@ -973,7 +974,7 @@ export default function App() {
 
       {notInHost && (
         <div className="banner banner-warning">
-          当前页面未运行在多维表格边栏中。请在多维表格里通过「插件 → 自定义插件」添加本服务地址。
+          当前不在多维表格中运行，请在多维表格「插件 → 自定义插件」添加本服务地址。
         </div>
       )}
 
@@ -1156,7 +1157,7 @@ export default function App() {
                 <span className="result-val">{mergeSummary.firstFileName}</span>
               </div>
               <div className="result-line">
-                <span className="result-key">数据总数</span>
+                <span className="result-key">合并概况</span>
                 <span className="result-val">
                   {mergeSummary.sourceFileCount} 个文件 / 共 {mergeSummary.totalDataRows} 行
                   {mergeSummary.skipped > 0 ? ` / 跳过 ${mergeSummary.skipped} 个` : ''}
@@ -1187,7 +1188,7 @@ export default function App() {
               onChange={(e) => setSettings((prev) => ({ ...prev, categoryColumnName: e.target.value }))}
             />
           </div>
-          <div className="group-label">判定规则（类别名称 / 公告类别数字 / 判定组合）</div>
+          <div className="group-label">判定规则</div>
           <div className="rule-list">
             {settings.categoryRules.map((rule, idx) => (
               <div className="rule-row" key={rule.id}>
@@ -1267,53 +1268,13 @@ export default function App() {
           <label className="check">
             <input
               type="checkbox"
-              checked={settings.categoryWriteBack}
-              disabled={disabled}
-              onChange={(e) =>
-                setSettings((prev) => ({ ...prev, categoryWriteBack: e.target.checked }))
-              }
-            />
-            判定后回写类别与类别数字到文本字段
-          </label>
-          {settings.categoryWriteBack && (
-            <>
-              <div className="form-row indent">
-                <label htmlFor="categoryNameField">类别字段名</label>
-                <input
-                  id="categoryNameField"
-                  type="text"
-                  value={settings.categoryNameFieldName}
-                  disabled={disabled}
-                  onChange={(e) =>
-                    setSettings((prev) => ({ ...prev, categoryNameFieldName: e.target.value }))
-                  }
-                />
-              </div>
-              <div className="form-row indent">
-                <label htmlFor="categoryNumberField">数字字段名</label>
-                <input
-                  id="categoryNumberField"
-                  type="text"
-                  value={settings.categoryNumberFieldName}
-                  disabled={disabled}
-                  onChange={(e) =>
-                    setSettings((prev) => ({ ...prev, categoryNumberFieldName: e.target.value }))
-                  }
-                />
-              </div>
-            </>
-          )}
-
-          <label className="check">
-            <input
-              type="checkbox"
               checked={settings.categoryCountWriteBack}
               disabled={disabled}
               onChange={(e) =>
                 setSettings((prev) => ({ ...prev, categoryCountWriteBack: e.target.checked }))
               }
             />
-            回填各类别数量到同名数字字段（隐藏字段也可写）
+            回填各类别数量到同名数字字段
           </label>
           <button type="button" className="primary-btn" disabled={disabled} onClick={() => void runJudge()}>
             {busy === 'judge' ? '正在判定并回填…' : '判定并汇算'}
@@ -1351,9 +1312,9 @@ export default function App() {
                       {j.matched ? `${j.category} · 数字 ${j.number}` : '未匹配'}
                     </span>
                   </div>
-                  {j.attachments.map((a) =>
+                  {j.attachments.map((a, aIdx) =>
                     a.rows.map((r) => (
-                      <div className="judge-row" key={`${a.fileName}-${r.rowNumber}`}>
+                      <div className="judge-row" key={`${aIdx}-${r.rowNumber}`}>
                         <span className="judge-text">{r.text || '（空）'}</span>
                         <span className="judge-meta">
                           {r.rowRed && <span className="mark-red">红字</span>}
@@ -1415,7 +1376,7 @@ export default function App() {
                 setSettings((prev) => ({ ...prev, templateFieldId: e.target.value, templateKey: '' }))
               }
             >
-              <option value="">请选择存放公告模板的附件字段</option>
+              <option value="">请选择附件字段</option>
               {templateAttachmentFields.map((f) => (
                 <option value={f.id} key={f.id}>
                   {f.name}
@@ -1454,7 +1415,7 @@ export default function App() {
           )}
 
           <div className="form-row">
-            <label htmlFor="dateFieldName">日期字段</label>
+            <label htmlFor="dateFieldName">日期字段名</label>
             <input
               id="dateFieldName"
               type="text"
@@ -1464,7 +1425,7 @@ export default function App() {
             />
           </div>
           <div className="form-row">
-            <label htmlFor="annNaming">命名规则</label>
+            <label htmlFor="annNaming">文件命名规则</label>
             <input
               id="annNaming"
               type="text"

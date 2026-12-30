@@ -272,16 +272,6 @@ function textCell(text: string): IOpenCellValue {
   return [{ type: 'text', text }] as unknown as IOpenCellValue;
 }
 
-/** 将文本写入记录的文本字段 */
-export async function setTextCell(
-  table: ITable,
-  recordId: string,
-  fieldId: string,
-  text: string,
-): Promise<void> {
-  await table.setCellValue(fieldId, recordId, textCell(text));
-}
-
 /** 将数字写入记录的数字字段（隐藏字段同样可写入） */
 export async function setNumberCell(
   table: ITable,
@@ -306,20 +296,6 @@ export async function ensureAttachmentField(table: ITable, name: string): Promis
     return (await table.addField({ name: altName, type: FieldType.Attachment })) as string;
   }
   return (await table.addField({ name, type: FieldType.Attachment })) as string;
-}
-
-/** 找到指定名称的文本字段，不存在则自动创建（同名但非文本字段时加后缀） */
-export async function ensureTextField(table: ITable, name: string): Promise<string> {
-  const metas = await table.getFieldMetaList();
-  const sameName = metas.find((f) => f.name === name);
-  if (sameName) {
-    if (sameName.type === FieldType.Text) return sameName.id;
-    const altName = `${name}_文本`;
-    const alt = metas.find((f) => f.name === altName && f.type === FieldType.Text);
-    if (alt) return alt.id;
-    return (await table.addField({ name: altName, type: FieldType.Text })) as string;
-  }
-  return (await table.addField({ name, type: FieldType.Text })) as string;
 }
 
 /** 合并结果表字段定义 */

@@ -235,11 +235,9 @@ interface MergeOptions {
 
 interface MergeSheetSummary {
   sheetName: string;
-  header: string[];
   dataRowCount: number;
   /** 是否将“序号”列按 1、2、3… 连续重排 */
   sequenceReindexed: boolean;
-  warnings: string[];
 }
 
 export interface MergeOutput {
@@ -465,10 +463,8 @@ export async function mergeWorkbooks(
     totalDataRows += group.dataRowCount;
     sheetSummaries.push({
       sheetName,
-      header: group.header,
       dataRowCount: group.dataRowCount,
       sequenceReindexed: seqIdx >= 0,
-      warnings: group.warnings,
     });
     group.warnings.forEach((w) => allWarnings.push(w));
   }

@@ -113,7 +113,6 @@ export function buildAnnounceVariables(params: {
   categoryNumber: string;
   recordName: string;
   index: number;
-  fileNameBase: string;
   date?: Date;
 }): AnnounceVariables {
   const now = params.date ?? new Date();
@@ -131,7 +130,7 @@ export function buildAnnounceVariables(params: {
     dateCompact,
     cnDate,
     index: String(params.index),
-    fileName: params.fileNameBase,
+    fileName: '',
   };
 }
 
@@ -155,7 +154,7 @@ export function buildFileName(namingTemplate: string, vars: AnnounceVariables, e
       return map[key] ?? match;
     },
   );
-  const cleaned = raw.replace(/[\\/:*?"<>|\r\n]/g, '_').trim() || '公告';
+  const cleaned = raw.replace(/[\\/:*?"<>|\r\n\u0000-\u001f]/g, '_').trim() || '公告';
   const withExt = cleaned.toLowerCase().endsWith(ext.toLowerCase()) ? cleaned : `${cleaned}${ext}`;
   return withExt.slice(0, 120);
 }
@@ -177,12 +176,11 @@ function normalizeDateText(input: string): string {
     .replace(/[．。]/g, '.')
     .replace(/[／]/g, '/')
     .replace(/[－—–﹣]/g, '-')
-    .replace(/[～〜]/g, '~')
     .replace(/[年]/g, '-')
     .replace(/[月]/g, '-')
     .replace(/[日号]/g, ' ')
     .replace(/至|到/g, ' ')
-    .replace(/[~～]/g, ' ')
+    .replace(/[~～〜]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }

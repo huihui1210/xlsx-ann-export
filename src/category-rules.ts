@@ -21,10 +21,10 @@ export interface CategoryRule {
 }
 
 export const CONDITION_LABELS: Record<CategoryCondition, string> = {
-  project_special: '有填充底 + 红字（项目·特殊）',
-  project_general: '有填充底 + 正常字色（项目·一般）',
-  repair_special: '无填充底 + 红字（维修·特殊）',
-  repair_general: '无填充底 + 正常字色（维修·一般）',
+  project_special: '有填充 + 红字（项目·特殊）',
+  project_general: '有填充 + 正常字色（项目·一般）',
+  repair_special: '无填充 + 红字（维修·特殊）',
+  repair_general: '无填充 + 正常字色（维修·一般）',
 };
 
 export const CONDITION_OPTIONS: CategoryCondition[] = [
@@ -324,7 +324,7 @@ export function judgeAttachment(
       ...base,
       sheetName: located.sheetName,
       headerRow: located.headerRow,
-      message: '“作业类别”列下没有有效数据行',
+      message: `“${columnName}”列下没有有效数据行`,
     };
   }
 
