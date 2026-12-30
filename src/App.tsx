@@ -921,7 +921,7 @@ export default function App() {
         <div className="header-icon">合</div>
         <div className="header-title">
           <h1>附件合并与公告生成</h1>
-          <span className="version">v0.7.9</span>
+          <span className="version">v0.7.10</span>
         </div>
         {logs.length > 0 && logsCollapsed && (
           <button type="button" className="log-pull" title="展开执行记录" onClick={expandLogs}>
