@@ -53,6 +53,8 @@ import {
   DOCX_MIME,
   buildAnnounceVariables,
   buildFileName,
+  filterDatesBySheets,
+  findSheetNameForDate,
   parseDateDisplay,
   renderAnnouncement,
 } from './ann-template';
@@ -133,6 +135,39 @@ function buildRecordScope(fields: FieldInfo[], record: BaseRecord): Record<strin
   return scope;
 }
 
+/**
+ * 按当天工作表统计覆盖公告作用域的数量字段：
+ * 类别同名字段取当天行数，汇总字段（维修/项目/作业计划）按当天类别合计重算。
+ */
+function buildDayScope(
+  baseScope: Record<string, string>,
+  dayCounts: Record<string, number> | null,
+  rules: CategoryRule[],
+): Record<string, string> {
+  if (!dayCounts) return baseScope;
+  const scope = { ...baseScope };
+  let repair = 0;
+  let project = 0;
+  rules.forEach((rule) => {
+    const name = rule.name.trim();
+    if (!name) return;
+    const count = dayCounts[name] ?? 0;
+    if (name in scope) scope[name] = String(count);
+    if (rule.condition.startsWith('project')) project += count;
+    else repair += count;
+  });
+  for (const key of ['维修作业', '维修']) {
+    if (key in scope) scope[key] = String(repair);
+  }
+  for (const key of ['项目作业', '项目']) {
+    if (key in scope) scope[key] = String(project);
+  }
+  for (const key of ['作业计划', '总计划']) {
+    if (key in scope) scope[key] = String(repair + project);
+  }
+  return scope;
+}
+
 export default function App() {
   const [ctx, setCtx] = useState<ContextInfo | null>(null);
   const [checking, setChecking] = useState(true);
@@ -177,6 +212,13 @@ export default function App() {
   const expandLogs = useCallback(() => {
     clearLogTimer();
     setLogsCollapsed(false);
+  }, [clearLogTimer]);
+
+  const clearPanel = useCallback(() => {
+    clearLogTimer();
+    setLogs([]);
+    setMergeSummary(null);
+    setJudgements(null);
   }, [clearLogTimer]);
 
   // 有新日志时展开执行记录，3 秒后自动收起
@@ -454,6 +496,7 @@ export default function App() {
       const firstFileName = tasks[0].attachment.name;
 
       const inputs: MergeInputFile[] = [];
+      let templateBuffer: ArrayBuffer | undefined;
       for (let i = 0; i < tasks.length; i += 1) {
         const task = tasks[i];
         setProgress({
@@ -469,6 +512,9 @@ export default function App() {
             task.record.recordId,
           );
           const workbook = await parseExcelFile(file);
+          if (!templateBuffer && inputs.length === 0) {
+            templateBuffer = await file.arrayBuffer();
+          }
           inputs.push({
             recordId: task.record.recordId,
             recordLabel: task.label,
@@ -488,6 +534,7 @@ export default function App() {
       const merged = await mergeWorkbooks(inputs, {
         headerRow: settings.mergeHeaderRow,
         sheetMode: settings.mergeSheetMode,
+        templateBuffer,
       });
 
       const now = new Date();
@@ -549,7 +596,7 @@ export default function App() {
       });
       pushLog(
         'info',
-        `表头沿用首份文件「${firstFileName}」，其余 ${Math.max(0, inputs.length - 1)} 份按上传时间先后追加${reindexed ? `，序号已重排为 1~${merged.totalDataRows}` : ''}`,
+        `表头与样式沿用首份文件「${firstFileName}」${inputs.length > 1 ? `，其余 ${inputs.length - 1} 份按上传时间先后追加` : ''}${reindexed ? `，序号已重排为 1~${merged.totalDataRows}` : ''}`,
       );
       pushLog(
         'success',
@@ -598,6 +645,7 @@ export default function App() {
             number: '',
             matched: false,
             conflict: false,
+            sheetNames: [],
             message: `读取失败：${errMsg(error)}`,
           });
         }
@@ -798,11 +846,25 @@ export default function App() {
           if (parsedDates.truncated) {
             pushLog('warn', `${label}：日期区间超过 ${parsedDates.dates.length} 天，已截断生成`);
           }
+          // 按作业计划表的工作表名筛选：表内没有的日期当天无承诺公告，不生成
+          const dates = filterDatesBySheets(parsedDates.dates, judge.sheetNames ?? []);
+          if (dates.length === 0) {
+            skipCount += 1;
+            pushLog('warn', `${label}：日期范围内没有作业计划表对应的日期，已跳过`);
+            continue;
+          }
 
           const recordScope = buildRecordScope(ctx.fields, record);
           const files: File[] = [];
-          for (let dIdx = 0; dIdx < parsedDates.dates.length; dIdx += 1) {
-            const dayDate = parsedDates.dates[dIdx];
+          for (let dIdx = 0; dIdx < dates.length; dIdx += 1) {
+            const dayDate = dates[dIdx];
+            // 公告数字取当天工作表统计（没有对应工作表时沿用记录字段值）
+            const daySheet = findSheetNameForDate(judge.sheetNames ?? [], dayDate);
+            const dayScope = buildDayScope(
+              recordScope,
+              daySheet ? judge.sheetCounts[daySheet] ?? {} : null,
+              settings.categoryRules,
+            );
             const dayText = formatYmd(dayDate);
             const vars = buildAnnounceVariables({
               category: judge.category,
@@ -822,7 +884,7 @@ export default function App() {
               total: records.length,
             });
 
-            const docxBlob = renderAnnouncement(templateBuffer, vars, recordScope);
+            const docxBlob = renderAnnouncement(templateBuffer, vars, dayScope);
             if (settings.annWriteDocx) {
               files.push(new File([docxBlob], `${baseName}.docx`, { type: DOCX_MIME }));
             }
@@ -842,7 +904,7 @@ export default function App() {
           okCount += 1;
           pushLog(
             'success',
-            `${label}：${judge.category}，${parsedDates.dates.length} 天共 ${files.length} 个文件`,
+            `${label}：${judge.category}，${dates.length} 天共 ${files.length} 个文件`,
           );
         } catch (error) {
           failCount += 1;
@@ -915,6 +977,7 @@ export default function App() {
   const selectedTemplate = templateCandidates.find(
     (c) => `${c.recordId}|${c.attachment.token}` === settings.templateKey,
   );
+  const hasPanelContent = logs.length > 0 || mergeSummary !== null || tally !== null;
 
   return (
     <div className="app">
@@ -924,7 +987,7 @@ export default function App() {
           <h1>Excel 合并与公告生成</h1>
           <span className="version">v0.7.10</span>
         </div>
-        {logs.length > 0 && logsCollapsed && (
+        {hasPanelContent && logsCollapsed && (
           <button type="button" className="log-pull" title="展开执行记录" onClick={expandLogs}>
             <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
               <path
@@ -940,12 +1003,12 @@ export default function App() {
         )}
       </header>
 
-      {logs.length > 0 && !logsCollapsed && (
+      {hasPanelContent && !logsCollapsed && (
         <section className="card">
           <div className="card-top">
             <span className="card-label">执行记录</span>
             <div className="log-actions">
-              <button type="button" className="text-btn" onClick={() => setLogs([])}>
+              <button type="button" className="text-btn" onClick={clearPanel}>
                 清空
               </button>
               <button type="button" className="log-toggle" title="收起执行记录" onClick={collapseLogs}>
@@ -962,13 +1025,97 @@ export default function App() {
               </button>
             </div>
           </div>
-          <div className="log-list">
-            {logs.map((item) => (
-              <div className={`log-item log-${item.level}`} key={item.id}>
-                {item.text}
+          {logs.length > 0 && (
+            <div className="log-list">
+              {logs.map((item) => (
+                <div className={`log-item log-${item.level}`} key={item.id}>
+                  {item.text}
+                </div>
+              ))}
+            </div>
+          )}
+          {mergeSummary && (
+            <div className="result-box">
+              <div className="result-line">
+                <span className="result-key">合并文件</span>
+                <span className="result-val">{mergeSummary.fileName}</span>
               </div>
-            ))}
-          </div>
+              <div className="result-line">
+                <span className="result-key">首份文件</span>
+                <span className="result-val">{mergeSummary.firstFileName}</span>
+              </div>
+              <div className="result-line">
+                <span className="result-key">合并概况</span>
+                <span className="result-val">
+                  {mergeSummary.sourceFileCount} 个文件 / 共 {mergeSummary.totalDataRows} 行
+                  {mergeSummary.skipped > 0 ? ` / 跳过 ${mergeSummary.skipped} 个` : ''}
+                </span>
+              </div>
+              {mergeSummary.sheets.map((s) => (
+                <div className="result-line" key={s.sheetName}>
+                  <span className="result-key">{s.sheetName}</span>
+                  <span className="result-val">
+                    {s.dataRowCount} 行{s.sequenceReindexed ? ' · 序号已重排' : ''}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+          {tally && (
+            <div className="tally-box">
+              <div className="tally-head">
+                <span>汇算统计</span>
+                <span className="tally-sub">
+                  {tally.recordCount} 条记录（已匹配 {tally.matchedRecords}）· {tally.rowCount} 行
+                </span>
+              </div>
+              <div className="tally-list">
+                {tally.items.map((item) => (
+                  <div className="tally-item" key={item.name}>
+                    <span className="tally-name">
+                      {item.name}
+                      {item.number ? <em>数字 {item.number}</em> : null}
+                    </span>
+                    <span className="tally-count">{item.count}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+          {judgements && judgements.length > 0 && (
+            <div className="judge-list">
+              {judgements.map((j) => (
+                <div className={`judge-item ${j.matched ? 'ok' : 'warn'}`} key={j.recordId}>
+                  <div className="judge-head">
+                    <span className="judge-name">{j.recordLabel}</span>
+                    <span className={`tag ${j.matched ? 'tag-blue' : 'tag-warn'}`}>
+                      {j.matched ? `${j.category} · 数字 ${j.number}` : '未匹配'}
+                    </span>
+                  </div>
+                  {j.attachments.map((a, aIdx) =>
+                    a.rows.map((r) => (
+                      <div className="judge-row" key={`${aIdx}-${r.sheetName}-${r.rowNumber}`}>
+                        <span className="judge-text">{r.text || '（空）'}</span>
+                        <span className="judge-meta">
+                          {r.rowRed && <span className="mark-red">红字</span>}
+                          {r.hasFill && r.fillArgb && (
+                            <span className="mark-fill">
+                              <i className="swatch" style={{ background: `#${r.fillArgb.slice(2)}` }} />
+                              填充
+                            </span>
+                          )}
+                        </span>
+                        <span className={`judge-cat ${r.matched ? '' : 'miss'}`}>
+                          {r.matched ? r.category : '未命中'}
+                        </span>
+                      </div>
+                    )),
+                  )}
+                  {j.message && <div className="judge-msg">{j.message}</div>}
+                </div>
+              ))}
+            </div>
+          )}
         </section>
       )}
 
@@ -1074,7 +1221,7 @@ export default function App() {
               }
             >
               <option value="first">仅第一个工作表</option>
-              <option value="all">全部工作表（按工作表名合并）</option>
+              <option value="all">全部工作表（合并为一个表）</option>
             </select>
           </div>
           <div className="group-label">合并结果存放方式（可多选）</div>
@@ -1145,34 +1292,6 @@ export default function App() {
           <button type="button" className="primary-btn" disabled={disabled} onClick={() => void runMerge()}>
             {busy === 'merge' ? '正在合并…' : '开始合并'}
           </button>
-
-          {mergeSummary && (
-            <div className="result-box">
-              <div className="result-line">
-                <span className="result-key">合并文件</span>
-                <span className="result-val">{mergeSummary.fileName}</span>
-              </div>
-              <div className="result-line">
-                <span className="result-key">首份文件</span>
-                <span className="result-val">{mergeSummary.firstFileName}</span>
-              </div>
-              <div className="result-line">
-                <span className="result-key">合并概况</span>
-                <span className="result-val">
-                  {mergeSummary.sourceFileCount} 个文件 / 共 {mergeSummary.totalDataRows} 行
-                  {mergeSummary.skipped > 0 ? ` / 跳过 ${mergeSummary.skipped} 个` : ''}
-                </span>
-              </div>
-              {mergeSummary.sheets.map((s) => (
-                <div className="result-line" key={s.sheetName}>
-                  <span className="result-key">{s.sheetName}</span>
-                  <span className="result-val">
-                    {s.dataRowCount} 行{s.sequenceReindexed ? ' · 序号已重排' : ''}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
         </section>
       )}
 
@@ -1279,63 +1398,6 @@ export default function App() {
           <button type="button" className="primary-btn" disabled={disabled} onClick={() => void runJudge()}>
             {busy === 'judge' ? '正在判定并回填…' : '判定并汇算'}
           </button>
-
-          {tally && (
-            <div className="tally-box">
-              <div className="tally-head">
-                <span>汇算统计</span>
-                <span className="tally-sub">
-                  {tally.recordCount} 条记录（已匹配 {tally.matchedRecords}）· {tally.rowCount} 行
-                </span>
-              </div>
-              <div className="tally-list">
-                {tally.items.map((item) => (
-                  <div className="tally-item" key={item.name}>
-                    <span className="tally-name">
-                      {item.name}
-                      {item.number ? <em>数字 {item.number}</em> : null}
-                    </span>
-                    <span className="tally-count">{item.count}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {judgements && judgements.length > 0 && (
-            <div className="judge-list">
-              {judgements.map((j) => (
-                <div className={`judge-item ${j.matched ? 'ok' : 'warn'}`} key={j.recordId}>
-                  <div className="judge-head">
-                    <span className="judge-name">{j.recordLabel}</span>
-                    <span className={`tag ${j.matched ? 'tag-blue' : 'tag-warn'}`}>
-                      {j.matched ? `${j.category} · 数字 ${j.number}` : '未匹配'}
-                    </span>
-                  </div>
-                  {j.attachments.map((a, aIdx) =>
-                    a.rows.map((r) => (
-                      <div className="judge-row" key={`${aIdx}-${r.rowNumber}`}>
-                        <span className="judge-text">{r.text || '（空）'}</span>
-                        <span className="judge-meta">
-                          {r.rowRed && <span className="mark-red">红字</span>}
-                          {r.hasFill && r.fillArgb && (
-                            <span className="mark-fill">
-                              <i className="swatch" style={{ background: `#${r.fillArgb.slice(2)}` }} />
-                              填充
-                            </span>
-                          )}
-                        </span>
-                        <span className={`judge-cat ${r.matched ? '' : 'miss'}`}>
-                          {r.matched ? r.category : '未命中'}
-                        </span>
-                      </div>
-                    )),
-                  )}
-                  {j.message && <div className="judge-msg">{j.message}</div>}
-                </div>
-              ))}
-            </div>
-          )}
         </section>
       )}
 

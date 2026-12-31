@@ -727,7 +727,6 @@ body {
   gap: 4px;
   max-height: 200px;
   overflow-y: auto;
-  margin-top: 8px;
 }
 
 .log-item {
@@ -736,25 +735,15 @@ body {
   padding: 5px 8px;
   border-radius: 4px;
   word-break: break-all;
-}
-
-.log-success {
-  background: #e8ffea;
-  color: #2ea121;
+  background: #f7f8fa;
+  color: #1f2329;
 }
 
 .log-error {
-  background: #ffece8;
   color: #d83931;
 }
 
 .log-warn {
-  background: #fff4e5;
   color: #d25f00;
-}
-
-.log-info {
-  background: #f0f5ff;
-  color: #245bdb;
 }
 

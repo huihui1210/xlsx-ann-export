@@ -218,12 +218,25 @@ export function parseDateDisplay(raw: string, maxDays = 62): DateParseResult {
     masked = masked.slice(0, start) + ' '.repeat(end - start) + masked.slice(end);
   };
 
-  // 1) 完整日期 YYYY-M-D / YYYY/M/D / YYYY.M.D
+  // 1) 完整日期 YYYY-M-D / YYYY/M/D / YYYY.M.D，以及同月区间简写（如 2027年1月1日-4日）
   let m: RegExpExecArray | null;
   const fullRe = /(?<!\d)(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?!\d)/g;
   while ((m = fullRe.exec(text))) {
-    tokens.push({ pos: m.index, year: Number(m[1]), month: Number(m[2]), day: Number(m[3]) });
-    blank(m.index, m.index + m[0].length);
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    tokens.push({ pos: m.index, year, month, day });
+    let end = m.index + m[0].length;
+    // 尾部 “-4” 或 “ 4”（源自“至4日”）表示同月结束日号
+    const rel = text.slice(end).match(/^(?:\s*-\s*|\s+)(\d{1,2})(?![\d/-])/);
+    if (rel) {
+      const endDay = Number(rel[1]);
+      if (endDay > day && isValidYmd(year, month, endDay)) {
+        tokens.push({ pos: m.index + 0.5, year, month, day: endDay });
+        end += rel[0].length;
+      }
+    }
+    blank(m.index, end);
   }
 
   // 2) 8 位连续日期 YYYYMMDD
@@ -238,8 +251,8 @@ export function parseDateDisplay(raw: string, maxDays = 62): DateParseResult {
     blank(m.index, m.index + m[0].length);
   }
 
-  // 3) 同月区间 M-D-D（如 12月29日-31日 -> 12-29 -31 / 12-29-31）
-  const sameMonthRe = /(?<!\d)(\d{1,2})[-/.](\d{1,2})\s*-\s*(\d{1,2})(?!\d)/g;
+  // 3) 同月区间 M-D-D（如 12月29日-31日 -> 12-29 -31 / 12-29-31 / 12-29 31）
+  const sameMonthRe = /(?<!\d)(\d{1,2})[-/.](\d{1,2})(?:\s*-\s*|\s+)(\d{1,2})(?![\d/-])/g;
   while ((m = sameMonthRe.exec(masked))) {
     const mon = Number(m[1]);
     const d1 = Number(m[2]);
@@ -304,4 +317,68 @@ export function parseDateDisplay(raw: string, maxDays = 62): DateParseResult {
     cursor.setDate(cursor.getDate() + 1);
   }
   return { dates: expanded, usedFallback: false, truncated };
+}
+
+/** 解析工作表名中的日期标记（如“1月4日”“1-4”“20270104”），无日期返回空数组 */
+function parseSheetDateMarks(name: string): { month: number | null; day: number }[] {
+  const text = name
+    .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+    .replace(/[／]/g, '/')
+    .replace(/[－—–﹣]/g, '-')
+    .replace(/[．。]/g, '.')
+    .replace(/\s+/g, '');
+  const ymd = text.match(/(?<!\d)(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?!\d)/);
+  if (ymd) {
+    const month = Number(ymd[3]);
+    const day = Number(ymd[4]);
+    if (isValidYmd(Number(ymd[1]), month, day)) return [{ month, day }];
+  }
+  const compact = text.match(/(?<!\d)(\d{4})(\d{2})(\d{2})(?!\d)/);
+  if (compact) {
+    const month = Number(compact[2]);
+    const day = Number(compact[3]);
+    if (isValidYmd(2000, month, day)) return [{ month, day }];
+  }
+  const md = text.match(/(?<!\d)(\d{1,2})(?:月|[-/.])(\d{1,2})[日号]?/);
+  if (md) {
+    const month = Number(md[1]);
+    const day = Number(md[2]);
+    if (isValidYmd(2000, month, day)) return [{ month, day }];
+  }
+  const dayOnly = text.match(/(?<!\d)(\d{1,2})[日号]/);
+  if (dayOnly) {
+    const day = Number(dayOnly[1]);
+    if (isValidYmd(2000, 1, day)) return [{ month: null, day }];
+  }
+  return [];
+}
+
+/**
+ * 按作业计划表的工作表名筛选需要生成公告的日期：
+ * 工作表名写明日期（如“1月4日”），未出现的日期当天没有承诺公告，不生成；
+ * 工作表名均不含日期信息时不做筛选，保留全部日期。
+ */
+export function filterDatesBySheets(dates: Date[], sheetNames: string[]): Date[] {
+  const marks = sheetNames.flatMap(parseSheetDateMarks);
+  if (marks.length === 0) return dates;
+  const monthDays = new Set(
+    marks.filter((mk) => mk.month !== null).map((mk) => `${mk.month}-${mk.day}`),
+  );
+  const daysOnly = new Set(marks.filter((mk) => mk.month === null).map((mk) => mk.day));
+  return dates.filter(
+    (d) => monthDays.has(`${d.getMonth() + 1}-${d.getDate()}`) || daysOnly.has(d.getDate()),
+  );
+}
+
+/** 在工作表名中找出与指定日期匹配的名称（无日期标记时返回 null） */
+export function findSheetNameForDate(sheetNames: string[], date: Date): string | null {
+  const target = `${date.getMonth() + 1}-${date.getDate()}`;
+  for (const name of sheetNames) {
+    for (const mark of parseSheetDateMarks(name)) {
+      if (mark.month === null ? mark.day === date.getDate() : `${mark.month}-${mark.day}` === target) {
+        return name;
+      }
+    }
+  }
+  return null;
 }

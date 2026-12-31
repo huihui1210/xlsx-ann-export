@@ -121,6 +121,8 @@ function isFilledArgb(argb: string | null | undefined): boolean {
 /* ---------------- 判定 ---------------- */
 
 interface RowJudgement {
+  /** 该行所在工作表名（如“1月4日”），用于按天统计 */
+  sheetName: string;
   rowNumber: number;
   text: string;
   /** 行内存在红色字体（判定为“特殊”） */
@@ -145,6 +147,8 @@ export interface AttachmentJudgement {
   number: string;
   matched: boolean;
   conflict: boolean;
+  /** Excel 内全部工作表名（公告按工作表日期筛选生成日期） */
+  sheetNames: string[];
   message?: string;
 }
 
@@ -158,6 +162,10 @@ export interface RecordJudgement {
   conflict: boolean;
   /** 各作业类别的行数统计（类别名 → 行数），用于回填同名数字字段 */
   counts: Record<string, number>;
+  /** 按工作表（日期）统计的各类别行数，用于按天生成公告 */
+  sheetCounts: Record<string, Record<string, number>>;
+  /** 源附件 Excel 的全部工作表名（按工作表日期筛选公告生成日期） */
+  sheetNames: string[];
   message?: string;
 }
 
@@ -166,12 +174,18 @@ function cellIsEmpty(cell: ParsedCell | undefined): boolean {
   return cell.text.trim() === '' && !isRedArgb(cell.fontArgb) && !isFilledArgb(cell.fillArgb);
 }
 
-function findCategoryColumn(
-  workbook: ParsedWorkbook,
-  columnName: string,
-): { sheetName: string; headerRow: number; colIdx: number; rows: ParsedRow[] } | null {
+interface LocatedSheet {
+  sheetName: string;
+  headerRow: number;
+  colIdx: number;
+  rows: ParsedRow[];
+}
+
+/** 找出所有包含“作业类别”列的工作表（一个工作簿按日期分多个 sheet） */
+function findCategorySheets(workbook: ParsedWorkbook, columnName: string): LocatedSheet[] {
   const target = columnName.trim();
-  if (!target) return null;
+  if (!target) return [];
+  const located: LocatedSheet[] = [];
   for (const sheet of workbook.sheets) {
     let exact: { headerRow: number; colIdx: number } | null = null;
     let fuzzy: { headerRow: number; colIdx: number } | null = null;
@@ -188,10 +202,15 @@ function findCategoryColumn(
     const found = exact ?? fuzzy;
     if (found) {
       const dataRows = sheet.rows.filter((row) => row.index > found.headerRow);
-      return { sheetName: sheet.name, headerRow: found.headerRow, colIdx: found.colIdx, rows: dataRows };
+      located.push({
+        sheetName: sheet.name,
+        headerRow: found.headerRow,
+        colIdx: found.colIdx,
+        rows: dataRows,
+      });
     }
   }
-  return null;
+  return located;
 }
 
 interface RowFeatures {
@@ -288,42 +307,47 @@ export function judgeAttachment(
     number: '',
     matched: false,
     conflict: false,
+    sheetNames: workbook.sheets.map((s) => s.name),
   };
-  const located = findCategoryColumn(workbook, columnName);
-  if (!located) {
+  const locatedList = findCategorySheets(workbook, columnName);
+  if (locatedList.length === 0) {
     return { ...base, message: `未找到“${columnName}”列` };
   }
   const hasStyle = workbook.hasStyle;
   const rows: RowJudgement[] = [];
-  for (const row of located.rows) {
-    const cell = row.cells[located.colIdx];
-    if (cellIsEmpty(cell)) continue;
-    const features = extractFeatures(row, located.colIdx, hasStyle);
-    let hit: CategoryRule | null = null;
-    for (const rule of rules) {
-      if (matchRule(rule, features)) {
-        hit = rule;
-        break;
+  for (const located of locatedList) {
+    for (const row of located.rows) {
+      const cell = row.cells[located.colIdx];
+      if (cellIsEmpty(cell)) continue;
+      const features = extractFeatures(row, located.colIdx, hasStyle);
+      let hit: CategoryRule | null = null;
+      for (const rule of rules) {
+        if (matchRule(rule, features)) {
+          hit = rule;
+          break;
+        }
       }
+      rows.push({
+        sheetName: located.sheetName,
+        rowNumber: row.index,
+        text: features.text,
+        rowRed: features.fontRed,
+        hasFill: features.hasFill,
+        fillArgb: features.fillArgb,
+        category: hit ? hit.name : '',
+        number: hit ? hit.number : '',
+        ruleId: hit ? hit.id : '',
+        matched: hit !== null,
+      });
     }
-    rows.push({
-      rowNumber: row.index,
-      text: features.text,
-      rowRed: features.fontRed,
-      hasFill: features.hasFill,
-      fillArgb: features.fillArgb,
-      category: hit ? hit.name : '',
-      number: hit ? hit.number : '',
-      ruleId: hit ? hit.id : '',
-      matched: hit !== null,
-    });
   }
 
+  const first = locatedList[0];
   if (rows.length === 0) {
     return {
       ...base,
-      sheetName: located.sheetName,
-      headerRow: located.headerRow,
+      sheetName: first.sheetName,
+      headerRow: first.headerRow,
       message: `“${columnName}”列下没有有效数据行`,
     };
   }
@@ -336,8 +360,8 @@ export function judgeAttachment(
 
   return {
     ...base,
-    sheetName: located.sheetName,
-    headerRow: located.headerRow,
+    sheetName: first.sheetName,
+    headerRow: first.headerRow,
     rows,
     category: majority.category,
     number: majority.number,
@@ -354,10 +378,17 @@ export function summarizeRecord(
   attachments: AttachmentJudgement[],
 ): RecordJudgement {
   const counts: Record<string, number> = {};
+  const sheetCounts: Record<string, Record<string, number>> = {};
+  const sheetNames = Array.from(new Set(attachments.flatMap((a) => a.sheetNames ?? [])));
   attachments.forEach((a) => {
     a.rows.forEach((r) => {
       if (r.matched && r.category) {
         counts[r.category] = (counts[r.category] ?? 0) + 1;
+        const day = r.sheetName || '';
+        if (day) {
+          const dayMap = sheetCounts[day] ?? (sheetCounts[day] = {});
+          dayMap[r.category] = (dayMap[r.category] ?? 0) + 1;
+        }
       }
     });
   });
@@ -372,6 +403,8 @@ export function summarizeRecord(
       matched: false,
       conflict: false,
       counts,
+      sheetCounts,
+      sheetNames,
       message: '源附件字段中没有 Excel 文件',
     };
   }
@@ -394,6 +427,8 @@ export function summarizeRecord(
       matched: false,
       conflict: false,
       counts,
+      sheetCounts,
+      sheetNames,
       message,
     };
   }
@@ -410,6 +445,8 @@ export function summarizeRecord(
     matched: majority.matched,
     conflict: majority.conflict,
     counts,
+    sheetCounts,
+    sheetNames,
     message: messages.length > 0 ? Array.from(new Set(messages)).join('；') : undefined,
   };
 }

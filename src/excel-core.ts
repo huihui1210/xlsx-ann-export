@@ -229,8 +229,10 @@ export interface MergeInputFile {
 interface MergeOptions {
   /** 表头所在行号（从 1 开始） */
   headerRow: number;
-  /** 仅合并每个文件的第一个工作表，或按工作表名合并全部工作表 */
+  /** 仅取每个文件的第一个工作表，或取全部工作表（都合并到同一个表） */
   sheetMode: 'first' | 'all';
+  /** 首份文件的原始内容（.xlsx），用于沿用原表格的标题、表头与样式 */
+  templateBuffer?: ArrayBuffer;
 }
 
 interface MergeSheetSummary {
@@ -252,6 +254,8 @@ interface GroupState {
   sheetName: string;
   header: string[];
   outRows: string[][];
+  /** 与 outRows 对应的源单元格样式提示（字体色 / 填充色 ARGB），用于还原逐行分类颜色 */
+  rowStyles: { fontArgbs: (string | null)[]; fillArgbs: (string | null)[] }[];
   dataRowCount: number;
   warnings: string[];
   warnedMissing: Set<string>;
@@ -279,17 +283,49 @@ function uniqueHeaderCells(row: ParsedRow | undefined, colCount: number): string
   return result;
 }
 
-function sanitizeSheetName(name: string, used: Set<string>): string {
-  const cleaned = name.replace(/[\\/?*[\]:]/g, ' ').trim() || '合并结果';
-  let candidate = cleaned.slice(0, 31);
-  let counter = 2;
-  while (used.has(candidate)) {
-    const suffix = `(${counter})`;
-    counter += 1;
-    candidate = `${cleaned.slice(0, 31 - suffix.length)}${suffix}`;
+function isHeaderLikeRow(row: ParsedRow): boolean {
+  return row.cells.some((c) => /序号|作业类别|工作内容|专业|作业区域/.test(c.text.trim()));
+}
+
+function isDataRowLike(row: ParsedRow): boolean {
+  return /^\d+$/.test((row.cells[0]?.text ?? '').trim());
+}
+
+/** 整行合并单元格的标题行（各列文本完全相同） */
+function isTitleRowLike(row: ParsedRow): boolean {
+  const texts = row.cells.map((c) => c.text.trim()).filter(Boolean);
+  return texts.length > 1 && texts.every((t) => t === texts[0]);
+}
+
+/**
+ * 确定工作表的实际表头行：优先使用设置的行；
+ * 若该行是标题行（整行合并单元格）或数据行（首列为序号数字），
+ * 则在附近自动寻找包含表头特征的行，避免标题/数据行被当成表头导致少一行。
+ */
+function resolveHeaderRow(
+  sheet: ParsedSheet,
+  configuredRow: number,
+): { row: ParsedRow | undefined; index: number; corrected: boolean } {
+  const configured = sheet.rows.find((row) => row.index === configuredRow);
+  if (!configured) {
+    const auto = sheet.rows.find((row) => row.index <= 10 && isHeaderLikeRow(row));
+    return { row: auto, index: auto?.index ?? configuredRow, corrected: !!auto };
   }
-  used.add(candidate);
-  return candidate;
+  if (isTitleRowLike(configured)) {
+    const below = sheet.rows.find(
+      (row) => row.index > configuredRow && row.index <= configuredRow + 5 && isHeaderLikeRow(row),
+    );
+    if (below) return { row: below, index: below.index, corrected: true };
+  }
+  if (isDataRowLike(configured)) {
+    const above = [...sheet.rows]
+      .reverse()
+      .find(
+        (row) => row.index < configuredRow && row.index >= configuredRow - 5 && isHeaderLikeRow(row),
+      );
+    if (above) return { row: above, index: above.index, corrected: true };
+  }
+  return { row: configured, index: configuredRow, corrected: false };
 }
 
 function displayWidth(text: string): number {
@@ -308,6 +344,9 @@ export async function mergeWorkbooks(
   const groups = new Map<string, GroupState>();
   const allWarnings: string[] = [];
   const headerRow = Math.max(1, Math.floor(options.headerRow) || 1);
+  const headerFixes = new Map<string, { from: number; to: number; sheets: string[] }>();
+  let baseSheet: { sheetName: string; headerRow: number } | null = null;
+  const mergedSheetNames = new Set<string>();
   let usedFileCount = 0;
 
   for (const input of inputs) {
@@ -322,10 +361,19 @@ export async function mergeWorkbooks(
     let fileUsed = false;
 
     for (const sheet of sheets) {
-      const groupKey = options.sheetMode === 'first' ? '合并结果' : sheet.name;
+      // 所有工作表统一合并到同一个结果表
+      const groupKey = '合并结果';
       let group = groups.get(groupKey);
-      const headerRowData = sheet.rows.find((row) => row.index === headerRow);
-      const dataRows = sheet.rows.filter((row) => row.index > headerRow);
+      const resolved = resolveHeaderRow(sheet, headerRow);
+      const headerRowData = resolved.row;
+      if (headerRowData && resolved.corrected) {
+        const key = `${headerRow}->${resolved.index}`;
+        const fix = headerFixes.get(key) ?? { from: headerRow, to: resolved.index, sheets: [] };
+        fix.sheets.push(sheet.name);
+        headerFixes.set(key, fix);
+      }
+      const dataRows = sheet.rows.filter((row) => row.index > resolved.index);
+      if (headerRowData) mergedSheetNames.add(sheet.name);
 
       if (!group) {
         if (!headerRowData) {
@@ -339,12 +387,14 @@ export async function mergeWorkbooks(
           sheetName: groupKey,
           header,
           outRows: [],
+          rowStyles: [],
           dataRowCount: 0,
           warnings: [],
           warnedMissing: new Set(),
           warnedExtra: new Set(),
         };
         groups.set(groupKey, group);
+        if (!baseSheet) baseSheet = { sheetName: sheet.name, headerRow: resolved.index };
         // 基准文件的表头直接对齐
         const headerMap = new Map<string, number>();
         header.forEach((name, idx) => {
@@ -398,24 +448,22 @@ export async function mergeWorkbooks(
     if (fileUsed) usedFileCount += 1;
   }
 
-  // 写出工作簿
-  const workbook = new ExcelJS.Workbook();
-  const usedSheetNames = new Set<string>();
+  headerFixes.forEach((fix) => {
+    allWarnings.push(
+      `工作表「${fix.sheets.join('、')}」表头实际位于第 ${fix.to} 行（设置为第 ${fix.from} 行），已按实际表头合并`,
+    );
+  });
+
+  // 写出工作簿：所有工作表合并为一个表，优先沿用首份文件的标题、表头与样式
+  const group = groups.get('合并结果');
+  // 只有一个源工作表时保留原工作表名，多个工作表合并后统一命名为“合并结果”
+  const outputSheetName =
+    mergedSheetNames.size === 1 ? Array.from(mergedSheetNames)[0] : '合并结果';
   const sheetSummaries: MergeSheetSummary[] = [];
   let totalDataRows = 0;
+  let workbook: ExcelJS.Workbook | null = null;
 
-  const thinBorder: Partial<ExcelJS.Borders> = {
-    top: { style: 'thin', color: { argb: 'FFDEE0E3' } },
-    left: { style: 'thin', color: { argb: 'FFDEE0E3' } },
-    bottom: { style: 'thin', color: { argb: 'FFDEE0E3' } },
-    right: { style: 'thin', color: { argb: 'FFDEE0E3' } },
-  };
-
-  for (const group of groups.values()) {
-    const sheetName = sanitizeSheetName(group.sheetName, usedSheetNames);
-    const ws = workbook.addWorksheet(sheetName, {
-      views: [{ state: 'frozen', ySplit: 1 }],
-    });
+  if (group) {
     // 表头保持第一份文件原样；若存在“序号”列，合并后按 1、2、3… 连续重排
     const headers = [...group.header];
     const seqIdx = findSequenceColumn(headers);
@@ -424,49 +472,81 @@ export async function mergeWorkbooks(
         values[seqIdx] = String(idx + 1);
       });
     }
-    const widthTrack: number[] = headers.map((h) => displayWidth(h));
-
-    // 表头行
-    const headExcelRow = ws.getRow(1);
-    headExcelRow.height = 24;
-    headers.forEach((text, idx) => {
-      const cell = headExcelRow.getCell(idx + 1);
-      cell.value = text;
-      cell.font = { name: 'Microsoft YaHei', size: 11, bold: true, color: { argb: 'FF1F2329' } };
-      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEEF3FD' } };
-      cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
-      cell.border = thinBorder;
-    });
-
-    // 数据行
-    group.outRows.forEach((values, rowIdx) => {
-      const excelRow = ws.getRow(rowIdx + 2);
-      excelRow.height = 20;
-      values.forEach((value, colIdx) => {
-        const cell = excelRow.getCell(colIdx + 1);
-        cell.value = value;
-        cell.font = { name: 'Microsoft YaHei', size: 11, color: { argb: 'FF1F2329' } };
-        if (rowIdx % 2 === 1) {
-          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF7F8FA' } };
-        }
-        cell.alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
-        cell.border = thinBorder;
-        widthTrack[colIdx] = Math.max(widthTrack[colIdx], displayWidth(String(value)));
-      });
-    });
-
-    ws.columns.forEach((column, idx) => {
-      const width = Math.min(40, Math.max(8, (widthTrack[idx] ?? 8) + 2));
-      column.width = width;
-    });
-
-    totalDataRows += group.dataRowCount;
+    totalDataRows = group.dataRowCount;
     sheetSummaries.push({
-      sheetName,
+      sheetName: outputSheetName,
       dataRowCount: group.dataRowCount,
       sequenceReindexed: seqIdx >= 0,
     });
     group.warnings.forEach((w) => allWarnings.push(w));
+
+    if (options.templateBuffer && baseSheet) {
+      try {
+        const tpl = new ExcelJS.Workbook();
+        await tpl.xlsx.load(options.templateBuffer as unknown as ExcelJS.Buffer);
+        const ws = tpl.getWorksheet(baseSheet.sheetName);
+        if (ws && baseSheet.headerRow <= ws.rowCount) {
+          [...tpl.worksheets].forEach((other) => {
+            if (other.id !== ws.id) tpl.removeWorksheet(other.id);
+          });
+          if (ws.name !== outputSheetName) ws.name = outputSheetName;
+          const dataStart = baseSheet.headerRow + 1;
+          // 取原表首条数据行的样式，应用到所有合并数据行
+          const sampleStyles: (ExcelJS.Style | undefined)[] = [];
+          let sampleHeight: number | undefined;
+          if (dataStart <= ws.rowCount) {
+            const sampleRow = ws.getRow(dataStart);
+            sampleHeight = sampleRow.height;
+            for (let c = 1; c <= headers.length; c += 1) {
+              const style = sampleRow.getCell(c).style;
+              sampleStyles[c] = style
+                ? (JSON.parse(JSON.stringify(style)) as ExcelJS.Style)
+                : undefined;
+            }
+          }
+          if (ws.rowCount >= dataStart) {
+            ws.spliceRows(dataStart, ws.rowCount - dataStart + 1);
+          }
+          group.outRows.forEach((values, rowIdx) => {
+            const row = ws.getRow(dataStart + rowIdx);
+            if (sampleHeight) row.height = sampleHeight;
+            const rowStyle = group.rowStyles[rowIdx];
+            values.forEach((value, colIdx) => {
+              const cell = row.getCell(colIdx + 1);
+              cell.value = value === '' ? null : normalizeCellValue(value);
+              const style = sampleStyles[colIdx + 1];
+              if (style) cell.style = JSON.parse(JSON.stringify(style)) as ExcelJS.Style;
+              // 还原源行的字体颜色与填充色（保留红字/填充标记）
+              const fontArgb = rowStyle?.fontArgbs[colIdx] ?? null;
+              const fillArgb = rowStyle?.fillArgbs[colIdx] ?? null;
+              const baseFont = { ...(cell.font ?? {}) };
+              if (fontArgb) {
+                cell.font = { ...baseFont, color: { argb: fontArgb } };
+              } else if (baseFont.color?.argb && baseFont.color.argb !== 'FF000000') {
+                cell.font = { ...baseFont, color: { argb: 'FF000000' } };
+              }
+              if (fillArgb) {
+                cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: fillArgb } };
+              } else if (
+                style?.fill &&
+                style.fill.type === 'pattern' &&
+                style.fill.pattern &&
+                style.fill.pattern !== 'none'
+              ) {
+                cell.fill = { type: 'pattern', pattern: 'none' };
+              }
+            });
+          });
+          workbook = tpl;
+        }
+      } catch {
+        workbook = null;
+      }
+    }
+  }
+
+  if (!workbook) {
+    workbook = buildSimpleWorkbook(outputSheetName, group?.header ?? [], group?.outRows ?? []);
   }
 
   const buffer = await workbook.xlsx.writeBuffer();
@@ -483,6 +563,62 @@ export async function mergeWorkbooks(
   };
 }
 
+/** 纯数字文本还原为数值（避免出现“数字以文本存储”提示；保留前导零与长编号） */
+function normalizeCellValue(text: string): string | number {
+  if (text.length <= 15 && /^(0|[1-9]\d*)(\.\d+)?$/.test(text)) return Number(text);
+  return text;
+}
+
+/** 无原表样式可用（非 .xlsx 或匹配失败）时，按简洁样式新建结果工作簿 */
+function buildSimpleWorkbook(
+  sheetName: string,
+  headers: string[],
+  outRows: string[][],
+): ExcelJS.Workbook {
+  const workbook = new ExcelJS.Workbook();
+  const ws = workbook.addWorksheet(sheetName, { views: [{ state: 'frozen', ySplit: 1 }] });
+  const thinBorder: Partial<ExcelJS.Borders> = {
+    top: { style: 'thin', color: { argb: 'FFDEE0E3' } },
+    left: { style: 'thin', color: { argb: 'FFDEE0E3' } },
+    bottom: { style: 'thin', color: { argb: 'FFDEE0E3' } },
+    right: { style: 'thin', color: { argb: 'FFDEE0E3' } },
+  };
+  const widthTrack: number[] = headers.map((h) => displayWidth(h));
+
+  const headExcelRow = ws.getRow(1);
+  headExcelRow.height = 24;
+  headers.forEach((text, idx) => {
+    const cell = headExcelRow.getCell(idx + 1);
+    cell.value = text;
+    cell.font = { name: 'Microsoft YaHei', size: 11, bold: true, color: { argb: 'FF1F2329' } };
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEEF3FD' } };
+    cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+    cell.border = thinBorder;
+  });
+
+  outRows.forEach((values, rowIdx) => {
+    const excelRow = ws.getRow(rowIdx + 2);
+    excelRow.height = 20;
+    values.forEach((value, colIdx) => {
+      const cell = excelRow.getCell(colIdx + 1);
+      cell.value = value === '' ? null : normalizeCellValue(value);
+      cell.font = { name: 'Microsoft YaHei', size: 11, color: { argb: 'FF1F2329' } };
+      if (rowIdx % 2 === 1) {
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF7F8FA' } };
+      }
+      cell.alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
+      cell.border = thinBorder;
+      widthTrack[colIdx] = Math.max(widthTrack[colIdx], displayWidth(String(value)));
+    });
+  });
+
+  ws.columns.forEach((column, idx) => {
+    const width = Math.min(40, Math.max(8, (widthTrack[idx] ?? 8) + 2));
+    column.width = width;
+  });
+  return workbook;
+}
+
 function collectDataRows(
   group: GroupState,
   targetHeader: string[],
@@ -490,13 +626,19 @@ function collectDataRows(
   dataRows: ParsedRow[],
 ): void {
   for (const row of dataRows) {
-    const values = targetHeader.map((name) => {
+    const values: string[] = [];
+    const fontArgbs: (string | null)[] = [];
+    const fillArgbs: (string | null)[] = [];
+    targetHeader.forEach((name) => {
       const srcIdx = columnMap.get(name);
-      if (srcIdx === undefined) return '';
-      return row.cells[srcIdx]?.text ?? '';
+      const cell = srcIdx === undefined ? undefined : row.cells[srcIdx];
+      values.push(cell?.text ?? '');
+      fontArgbs.push(cell?.fontArgb ?? null);
+      fillArgbs.push(cell?.fillArgb ?? null);
     });
     if (values.every((v) => v.trim() === '')) continue;
     group.outRows.push(values);
+    group.rowStyles.push({ fontArgbs, fillArgbs });
     group.dataRowCount += 1;
   }
 }
